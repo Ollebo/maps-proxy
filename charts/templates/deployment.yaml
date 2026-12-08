@@ -33,7 +33,7 @@ spec:
         app: {{ .Values.name }}
     spec:
       containers:
-        - image: ollebo/maps-proxy:{{ .Values.image.tag }}
+        - image: {{ .Values.image.repository | default "ghcr.io/ollebo/maps-proxy" }}:{{ .Values.image.tag }}
           name: proxy
           imagePullPolicy: Always
           ports:
