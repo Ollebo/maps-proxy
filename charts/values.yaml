@@ -7,6 +7,7 @@
 
 name: maps-proxy
 image:
+  repository: ghcr.io/ollebo/maps-proxy
   tag: latest
 
 
