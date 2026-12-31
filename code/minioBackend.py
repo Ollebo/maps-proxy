@@ -1,9 +1,10 @@
 from minio import Minio
 from minio.error import S3Error
-from flask import make_response, request, jsonify
+from flask import Response, make_response, request, jsonify, send_file
 import errno
 import os
 import os.path
+import threading
 import time
 
 import urllib3
@@ -35,6 +36,19 @@ client = Minio(_endpoint,
 
 
 FILE_PREFIX = "/file_cache/"
+
+# The cache volume is an emptyDir with a size limit, and going over the limit
+# gets the pod evicted. So the cache is trimmed to FILE_CACHE_MAX_BYTES (oldest
+# use first), and an object above FILE_CACHE_MAX_OBJECT_BYTES is never written
+# to it: it is streamed straight from object storage instead.
+FILE_CACHE_MAX_BYTES = int(os.environ.get("FILE_CACHE_MAX_BYTES", str(3 * 1024 ** 3)))
+FILE_CACHE_MAX_OBJECT_BYTES = int(
+    os.environ.get("FILE_CACHE_MAX_OBJECT_BYTES", str(256 * 1024 ** 2)))
+FILE_CACHE_TRIM_INTERVAL = int(os.environ.get("FILE_CACHE_TRIM_INTERVAL", "60"))
+# How long a browser may reuse a private or model file without asking again.
+# Never "public": these responses are for one logged-in member only.
+PRIVATE_MAX_AGE = int(os.environ.get("PRIVATE_MAX_AGE", "300"))
+STREAM_CHUNK = 256 * 1024
 
 
 def resolveBucket(path):
@@ -71,6 +85,18 @@ CONTENT_TYPES = {
     ".pbf": "application/vnd.mapbox-vector-tile",
     ".png": "image/png",
     ".pmtiles": "application/vnd.pmtiles",
+    # 3D: glTF and 3D Tiles. A .glb served without a type is refused by some
+    # loaders; the tile payloads have no registered type.
+    ".b3dm": "application/octet-stream",
+    ".bin": "application/octet-stream",
+    ".cmpt": "application/octet-stream",
+    ".glb": "model/gltf-binary",
+    ".gltf": "model/gltf+json",
+    ".i3dm": "application/octet-stream",
+    ".ktx2": "image/ktx2",
+    ".pnts": "application/octet-stream",
+    ".subtree": "application/octet-stream",
+    ".webp": "image/webp",
 }
 
 
@@ -194,15 +220,32 @@ def getFile(filename):
             return jsonify(body), status
         known_space = space_id
 
+    _, file_extension = os.path.splitext(key)
+    content_type = CONTENT_TYPES.get(file_extension.lower())
+
     FILE_DEST = FILE_PREFIX + bucket + "/" + key
     result = "hit"
     if not os.path.isfile(FILE_DEST):
         result = "miss"
         started = time.time()
         try:
+            # Models can be far larger than the cache volume. Ask for the size
+            # first and stream the big ones. Only for models: a HEAD in front of
+            # every public tile miss would cost more than it saves.
+            if kind == "model":
+                stat = client.stat_object(bucket, key)
+                if stat.size > FILE_CACHE_MAX_OBJECT_BYTES:
+                    response = _stream_object(bucket, key, stat, content_type)
+                    count("stream", known_space)
+                    map_metrics.OBJECT_BYTES.labels(kind, "stream").inc(
+                        _body_bytes(response))
+                    if map_id:
+                        map_metrics.record_map(map_space, map_id, kind + "_object", "stream")
+                    return _private_headers(response)
             os.makedirs(os.path.dirname(FILE_DEST), exist_ok=True)
             #Get the file from the bucket
-            client.fget_object(bucket, key, FILE_DEST)
+            fetched = client.fget_object(bucket, key, FILE_DEST)
+            _stamp(FILE_DEST, fetched)
         except Exception as error:
             failure = _classify_fetch_error(error)
             count(failure, known_space)
@@ -218,18 +261,197 @@ def getFile(filename):
                 map_metrics.log_error(kind + "_object", failure, key=key, error=repr(error))
             return jsonify({"error": "storage unavailable"}), 502
         map_metrics.OBJECT_FETCH_LATENCY.labels(kind).observe(time.time() - started)
+        _trim_cache_soon()
+    else:
+        _touch(FILE_DEST)
 
-    with open(FILE_DEST, "rb") as f:
-        theFile = f.read()
+    # send_file streams from disk (no whole-file read), answers Range with 206
+    # and If-None-Match / If-Modified-Since with 304.
+    # The ETag is mtime and size only. Werkzeug's own also hashes the local
+    # path, and _stamp() makes mtime the object's own, so every pod agrees.
+    cached = os.stat(FILE_DEST)
+    response = send_file(
+        FILE_DEST,
+        mimetype=content_type or "application/octet-stream",
+        conditional=True,
+        etag="{0}-{1}".format(int(cached.st_mtime), cached.st_size),
+        max_age=None,
+    )
+    response.headers.set("Accept-Ranges", "bytes")
+    if not content_type:
+        # Unknown extension: as before, send no type and let the client decide.
+        response.headers.pop("Content-Type", None)
 
     count(result, known_space or map_space)
-    map_metrics.OBJECT_BYTES.labels(kind, result).inc(len(theFile))
+    map_metrics.OBJECT_BYTES.labels(kind, result).inc(_body_bytes(response))
     if map_id:
         map_metrics.record_map(map_space, map_id, kind + "_object", result)
 
-    response = make_response(theFile)
-    _, file_extension = os.path.splitext(FILE_DEST)
-    content_type = CONTENT_TYPES.get(file_extension.lower())
+    if kind != "public":
+        _private_headers(response)
+    return response
+
+
+def _private_headers(response):
+    """Private and model files may be kept by the member's own browser only."""
+    response.headers.set(
+        "Cache-Control", "private, max-age={0}".format(PRIVATE_MAX_AGE))
+    return response
+
+
+def _body_bytes(response):
+    """Bytes this response will send (0 for a 304, the slice for a 206)."""
+    if response.status_code not in (200, 206):
+        return 0
+    try:
+        return int(response.headers.get("Content-Length") or 0)
+    except ValueError:
+        return 0
+
+
+def _stamp(path, fetched):
+    """Give the cached copy the object's own modification time.
+
+    send_file builds the ETag from mtime and size. With the download time as
+    mtime every pod would hand out a different ETag for the same object, and a
+    browser that revalidates against another pod would download it again.
+    """
+    modified = getattr(fetched, "last_modified", None)
+    if modified is None:
+        return
+    try:
+        os.utime(path, (time.time(), modified.timestamp()))
+    except OSError:
+        pass
+
+
+def _touch(path):
+    """Record a cache hit in atime, at most once an hour per file.
+
+    The trim removes the least recently used files first, and many mounts only
+    update atime once a day by themselves.
+    """
+    try:
+        st = os.stat(path)
+        now = time.time()
+        if now - st.st_atime > 3600:
+            os.utime(path, (now, st.st_mtime))
+    except OSError:
+        pass
+
+
+_trim_lock = threading.Lock()
+_last_trim = 0.0
+
+
+def _trim_cache_soon():
+    """Start a trim in the background, at most once per interval per worker."""
+    global _last_trim
+    now = time.time()
+    if now - _last_trim < FILE_CACHE_TRIM_INTERVAL:
+        return
+    if not _trim_lock.acquire(blocking=False):
+        return
+    _last_trim = now
+
+    def run():
+        try:
+            trim_cache()
+        except Exception as error:  # never let housekeeping break a request
+            print("ERROR trimming file cache: {0!r}".format(error))
+        finally:
+            _trim_lock.release()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def trim_cache(root=None, max_bytes=None):
+    """Delete least recently used files until the cache is under 80% of its cap.
+
+    Returns the number of files removed. Several workers may run this at once;
+    a file that is already gone is skipped. Removing a file that is being sent
+    is safe: the open handle keeps the data until the response ends.
+    """
+    root = root or FILE_PREFIX
+    max_bytes = FILE_CACHE_MAX_BYTES if max_bytes is None else max_bytes
+    files = []
+    total = 0
+    for dirpath, _dirs, names in os.walk(root):
+        for name in names:
+            path = os.path.join(dirpath, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            files.append((st.st_atime, st.st_size, path))
+            total += st.st_size
+    if total <= max_bytes:
+        return 0
+    target = max_bytes * 0.8
+    removed = 0
+    for _atime, size, path in sorted(files):
+        if total <= target:
+            break
+        try:
+            os.remove(path)
+        except OSError:
+            continue
+        total -= size
+        removed += 1
+    return removed
+
+
+def _stream_object(bucket, key, stat, content_type):
+    """Send a large object straight from object storage, without caching it.
+
+    Supports one byte range (206), If-None-Match (304) and an unsatisfiable
+    range (416). Memory use is one chunk, whatever the object size.
+    """
+    size = stat.size
+    tag = (stat.etag or "").strip('"')
+    etag = '"{0}"'.format(tag)
+    base = {"Accept-Ranges": "bytes", "ETag": etag}
+    if stat.last_modified is not None:
+        base["Last-Modified"] = stat.last_modified.strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+    if request.if_none_match.contains(tag):
+        return Response(status=304, headers=base)
+
+    start, stop, status = 0, size, 200
+    rng = request.range
+    if_range = request.headers.get("If-Range")
+    if rng is not None and rng.units == "bytes" and len(rng.ranges) == 1 \
+            and (if_range is None or if_range == etag):
+        span = rng.range_for_length(size)
+        if span is None:
+            headers = dict(base)
+            headers["Content-Range"] = "bytes */{0}".format(size)
+            return Response(status=416, headers=headers)
+        start, stop = span
+        status = 206
+
+    length = stop - start
+    headers = dict(base)
+    headers["Content-Length"] = str(length)
+    if status == 206:
+        headers["Content-Range"] = "bytes {0}-{1}/{2}".format(start, stop - 1, size)
     if content_type:
-        response.headers.set('Content-Type', content_type)
+        headers["Content-Type"] = content_type
+
+    if request.method == "HEAD" or length == 0:
+        return Response(status=status, headers=headers)
+
+    upstream = client.get_object(bucket, key, offset=start, length=length)
+
+    def body():
+        try:
+            for chunk in upstream.stream(STREAM_CHUNK):
+                yield chunk
+        finally:
+            upstream.close()
+            upstream.release_conn()
+
+    response = Response(body(), status=status, headers=headers, direct_passthrough=True)
+    if not content_type:
+        response.headers.pop("Content-Type", None)
     return response
