@@ -39,7 +39,8 @@ OBJECT_REQUESTS = Counter(
     "maps_object_requests_total", "Catch-all object requests (map files, layers, models)",
     ["kind", "space", "result"])
 # kind:   public | private | model
-# result: hit | miss | not_found | s3_error | cache_error | denied | blocked
+# result: hit | miss | stream | not_found | s3_error | cache_error | denied | blocked
+#   stream = a model too large for the file cache, sent straight from storage
 OBJECT_FETCH_LATENCY = Histogram(
     "maps_object_fetch_seconds", "S3 download latency on a file cache miss", ["kind"],
     buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120))
